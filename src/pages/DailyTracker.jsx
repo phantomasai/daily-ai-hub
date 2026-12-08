@@ -18,10 +18,15 @@ async function prepareMealPhoto(file) {
     throw new Error('Choose a JPEG, PNG, WebP, or GIF image. Convert HEIC photos to JPEG first.')
   }
 
+  let bitmap
+  try {
+    bitmap = await createImageBitmap(file)
+  } catch {
+    throw new Error('Could not read one of the photos. Try another image.')
+  }
   let photo = file
-  if (file.size > 512_000) {
-    const bitmap = await createImageBitmap(file)
-    try {
+  try {
+    if (file.size > 512_000) {
       const canvas = document.createElement('canvas')
       for (const [maxDimension, quality] of [[1800, 0.82], [1400, 0.75]]) {
         const scale = Math.min(1, maxDimension / Math.max(bitmap.width, bitmap.height))
@@ -34,9 +39,9 @@ async function prepareMealPhoto(file) {
         photo = await new Promise((resolve) => canvas.toBlob(resolve, 'image/jpeg', quality))
         if (photo && photo.size <= 512_000) break
       }
-    } finally {
-      bitmap.close()
     }
+  } finally {
+    bitmap.close()
   }
 
   // Five encoded images plus the prompt must fit within the server request limit.
