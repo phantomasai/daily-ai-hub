@@ -455,10 +455,10 @@ export function parseDailyTrackerAiResponse(text) {
 }
 
 /**
- * @param {{ text?: string, imageBase64?: string | null, currentItems: import('./dailyLogStorage.js').DailyLogItem[] }} params
+ * @param {{ text?: string, imageDataUrls?: string[], imageBase64?: string | null, currentItems: import('./dailyLogStorage.js').DailyLogItem[] }} params
  * @returns {Promise<{ ok: true, data: ReturnType<typeof parseDailyTrackerAiResponse> } | { ok: false, error: string }>}
  */
-export async function analyzeDailyTrackerInput({ text, imageBase64, currentItems }) {
+export async function analyzeDailyTrackerInput({ text, imageDataUrls, imageBase64, currentItems }) {
   const { provider, apiKey } = getAiSettings()
   const key = cleanApiKeyForHttp(apiKey)
   if (!key && provider === 'claude') {
@@ -467,32 +467,26 @@ export async function analyzeDailyTrackerInput({ text, imageBase64, currentItems
 
   const system = buildDailyTrackerSystemPrompt(currentItems)
   const rawText = (text || '').trim()
-  const userText =
-    imageBase64 && rawText
-      ? [
-          'User description (PRIORITY — follow this over the image if they differ):',
-          rawText,
-          'Also use the attached photo for portioning and visible items when it supports the description.',
-          'Interpret mixed Polish, English, and Spanish by meaning.',
-        ].join(' ')
-      : rawText
-        ? `User input (may mix Polish, English, Spanish — interpret by meaning): ${rawText}`
-        : imageBase64
-          ? 'Analyze this image for my daily log (meal or workout). Reply using the JSON rules.'
-          : ''
+  const images = (imageDataUrls ?? (imageBase64 ? [imageBase64] : [])).map(normalizeBase64ToDataUrl)
+  const userText = [
+    rawText && `User input (may mix Polish, English, Spanish — interpret by meaning and prioritize stated amounts): ${rawText}`,
+    images.length && 'Analyze the attached images together for one daily log entry (meal or workout).',
+    images.length && 'For a meal, use any readable nutrition label for its matching food. Scale its values to the amount eaten, using the user description or visible portion. Estimate unclear portions without assuming the whole package was eaten. Count each food once, even when it appears in multiple photos. Reply using the JSON rules.',
+  ].filter(Boolean).join(' ')
 
-  if (!userText && !imageBase64) {
+  if (!userText) {
     return { ok: false, error: 'Nothing to send.' }
   }
 
   try {
     let outText
-    if (imageBase64) {
-      const dataUrl = normalizeBase64ToDataUrl(imageBase64)
-      const plainBase64 = dataUrl.includes(',') ? dataUrl.split(',')[1] : dataUrl
-      const mediaType = dataUrl.slice('data:'.length, dataUrl.indexOf(';')).toLowerCase()
-
+    if (images.length) {
       if (provider === 'claude') {
+        const imageBlocks = images.map((dataUrl) => {
+          const mediaType = dataUrl.slice('data:'.length, dataUrl.indexOf(';')).toLowerCase()
+          const data = dataUrl.slice(dataUrl.indexOf(',') + 1)
+          return { type: 'image', source: { type: 'base64', media_type: mediaType, data } }
+        })
         outText = await anthropicMessages({
           apiKey: key,
           model: ANTHROPIC_MODEL,
@@ -502,7 +496,7 @@ export async function analyzeDailyTrackerInput({ text, imageBase64, currentItems
             {
               role: 'user',
               content: [
-                { type: 'image', source: { type: 'base64', media_type: mediaType, data: plainBase64 } },
+                ...imageBlocks,
                 { type: 'text', text: userText },
               ],
             },
@@ -529,7 +523,7 @@ export async function analyzeDailyTrackerInput({ text, imageBase64, currentItems
                 role: 'user',
                 content: [
                   { type: 'text', text: userText },
-                  { type: 'image_url', image_url: { url: dataUrl } },
+                  ...images.map((url) => ({ type: 'image_url', image_url: { url } })),
                 ],
               },
             ],
