@@ -10,6 +10,49 @@ import {
 } from '../dailyLogStorage.js'
 import { IconCamera, IconMic, IconPulse, IconSend, IconTrash, IconUtensils } from '../components/Icons.jsx'
 
+const MAX_MEAL_PHOTOS = 5
+const MEAL_PHOTO_TYPES = ['image/jpeg', 'image/png', 'image/webp', 'image/gif']
+
+async function prepareMealPhoto(file) {
+  if (!MEAL_PHOTO_TYPES.includes(file.type)) {
+    throw new Error('Choose a JPEG, PNG, WebP, or GIF image. Convert HEIC photos to JPEG first.')
+  }
+
+  let photo = file
+  if (file.size > 512_000) {
+    const bitmap = await createImageBitmap(file)
+    try {
+      const canvas = document.createElement('canvas')
+      for (const [maxDimension, quality] of [[1800, 0.82], [1400, 0.75]]) {
+        const scale = Math.min(1, maxDimension / Math.max(bitmap.width, bitmap.height))
+        canvas.width = Math.max(1, Math.round(bitmap.width * scale))
+        canvas.height = Math.max(1, Math.round(bitmap.height * scale))
+        const context = canvas.getContext('2d', { alpha: false })
+        context.fillStyle = '#fff'
+        context.fillRect(0, 0, canvas.width, canvas.height)
+        context.drawImage(bitmap, 0, 0, canvas.width, canvas.height)
+        photo = await new Promise((resolve) => canvas.toBlob(resolve, 'image/jpeg', quality))
+        if (photo && photo.size <= 512_000) break
+      }
+    } finally {
+      bitmap.close()
+    }
+  }
+
+  // Five encoded images plus the prompt must fit within the server request limit.
+  if (!photo || photo.size > 512_000) {
+    throw new Error('This photo is too large. Crop it to the meal or nutrition label and try again.')
+  }
+
+  const dataUrl = await new Promise((resolve, reject) => {
+    const reader = new FileReader()
+    reader.onload = () => resolve(reader.result)
+    reader.onerror = () => reject(new Error('Could not read image.'))
+    reader.readAsDataURL(photo)
+  })
+  return { id: crypto.randomUUID(), dataUrl }
+}
+
 function MacroBar({ label, current, target, colorClass }) {
   const pct = target > 0 ? Math.min(100, Math.round((current / target) * 100)) : 0
   return (
@@ -44,8 +87,8 @@ export default function DailyTracker() {
   const [dateKey, setDateKey] = useState(getTodayDateKey)
   const [items, setItems] = useState(() => loadDailyLog(getTodayDateKey()))
   const [draft, setDraft] = useState('')
-  /** @type {{ dataUrl: string } | null} */
-  const [pendingPhoto, setPendingPhoto] = useState(null)
+  const [mealPhotos, setMealPhotos] = useState([])
+  const [readingPhotos, setReadingPhotos] = useState(false)
   const [loading, setLoading] = useState(false)
   const [analyzingMeal, setAnalyzingMeal] = useState(false)
   const [voicePhase, setVoicePhase] = useState('idle')
@@ -80,19 +123,19 @@ export default function DailyTracker() {
     return () => window.removeEventListener('focus', onFocus)
   }, [])
 
-  const runAnalysis = async (text, imageBase64) => {
+  const runAnalysis = async (text, imageDataUrls = []) => {
     if (!hasApiKey) {
       setAiMessage('Please add your API key in Settings')
       return
     }
     setLoading(true)
-    setAnalyzingMeal(Boolean(imageBase64))
+    setAnalyzingMeal(imageDataUrls.length > 0)
     setAiMessage('')
     try {
       const snapshot = items
       const result = await analyzeDailyTrackerInput({
         text: text ?? draft,
-        imageBase64: imageBase64 ?? null,
+        imageDataUrls,
         currentItems: snapshot,
       })
       if (!result.ok) {
@@ -152,7 +195,7 @@ export default function DailyTracker() {
       if (d.suggestion) setMacroInsight(d.suggestion)
       setPendingSuggestion(null)
       setDraft('')
-      setPendingPhoto(null)
+      setMealPhotos([])
     } finally {
       setLoading(false)
       setAnalyzingMeal(false)
@@ -160,53 +203,57 @@ export default function DailyTracker() {
   }
 
   async function handleAnalyzeMeal() {
-    if (!pendingPhoto || loading) return
+    if (!mealPhotos.length || loading || readingPhotos) return
     const description = draft.trim()
-    await runAnalysis(description, pendingPhoto.dataUrl)
+    await runAnalysis(description, mealPhotos.map((photo) => photo.dataUrl))
   }
 
   async function handleSend() {
-    if (loading) return
-    if (pendingPhoto) {
+    if (loading || readingPhotos) return
+    if (mealPhotos.length) {
       await handleAnalyzeMeal()
       return
     }
     const t = draft.trim()
     if (!t) return
-    await runAnalysis(t, null)
+    await runAnalysis(t)
   }
 
   function handlePickPhoto() {
     fileRef.current?.click()
   }
 
-  function clearPendingPhoto() {
-    setPendingPhoto(null)
+  function removeMealPhoto(id) {
+    setMealPhotos((photos) => photos.filter((photo) => photo.id !== id))
   }
 
-  function handleFileChange(e) {
-    const file = e.target.files?.[0]
+  async function handleFileChange(e) {
+    const files = Array.from(e.target.files || [])
     e.target.value = ''
-    if (!file || loading) return
-    setPendingPhoto(null)
+    if (!files.length || loading || readingPhotos) return
+    const remaining = MAX_MEAL_PHOTOS - mealPhotos.length
+    if (remaining === 0) return
+    setReadingPhotos(true)
     setAiMessage('')
-    const reader = new FileReader()
-    reader.onerror = () => {
-      setAiMessage('Could not read image.')
-    }
-    reader.onload = () => {
-      const dataUrl = typeof reader.result === 'string' ? reader.result : ''
-      if (!dataUrl) {
-        setAiMessage('Could not read image.')
-        return
+    try {
+      const photos = []
+      const errors = new Set()
+      for (const file of files) {
+        if (photos.length === remaining) {
+          errors.add(`You can attach up to ${MAX_MEAL_PHOTOS} photos per meal.`)
+          break
+        }
+        try {
+          photos.push(await prepareMealPhoto(file))
+        } catch (error) {
+          errors.add(error instanceof Error ? error.message : 'Could not read image.')
+        }
       }
-      if (!/^data:image\/(?:jpeg|png|webp|gif);base64,/i.test(dataUrl)) {
-        setAiMessage('Choose a JPEG, PNG, WebP, or GIF image. Convert HEIC photos to JPEG first.')
-        return
-      }
-      setPendingPhoto({ dataUrl })
+      setMealPhotos((current) => [...current, ...photos])
+      if (errors.size) setAiMessage([...errors].join(' '))
+    } finally {
+      setReadingPhotos(false)
     }
-    reader.readAsDataURL(file)
   }
 
   function getVoiceRecorder() {
@@ -221,7 +268,7 @@ export default function DailyTracker() {
   }, [])
 
   async function toggleVoice() {
-    if (voicePhase === 'transcribing' || loading) return
+    if (voicePhase === 'transcribing' || loading || readingPhotos) return
 
     const rec = getVoiceRecorder()
 
@@ -232,8 +279,9 @@ export default function DailyTracker() {
         setTranscriptPreview(said)
         setDraft(said)
         window.setTimeout(() => setTranscriptPreview(''), 5000)
+        if (mealPhotos.length) return
         console.log('[voice] analysis started')
-        await runAnalysis(said, null)
+        await runAnalysis(said)
       } catch (err) {
         setAiMessage(err instanceof Error ? err.message : 'Could not capture voice.')
       }
@@ -256,11 +304,13 @@ export default function DailyTracker() {
   }
 
   const voiceBusy = voicePhase !== 'idle' || loading
-  const statusLabel = analyzingMeal
+  const statusLabel = readingPhotos ? 'Preparing photos…' : analyzingMeal
     ? 'Analyzing meal...'
     : getVoiceStatusLabel(voicePhase, loading)
-  const canAnalyzeMeal = Boolean(pendingPhoto) && !voiceBusy && hasApiKey
-  const canSendText = !pendingPhoto && draft.trim().length > 0 && !voiceBusy && hasApiKey
+  const hasPhotos = mealPhotos.length > 0
+  const canAddPhoto = !readingPhotos && !voiceBusy && hasApiKey && mealPhotos.length < MAX_MEAL_PHOTOS
+  const canAnalyzeMeal = hasPhotos && !readingPhotos && !voiceBusy && hasApiKey
+  const canSendText = !hasPhotos && !readingPhotos && draft.trim().length > 0 && !voiceBusy && hasApiKey
 
   useEffect(() => {
     const text = typeof location.state?.analyzeText === 'string' ? location.state.analyzeText.trim() : ''
@@ -268,7 +318,7 @@ export default function DailyTracker() {
     navigate('.', { replace: true, state: {} })
     setDraft(text)
     console.log('[voice] analysis started')
-    void runAnalysis(text, null)
+    void runAnalysis(text)
   }, [location.state?.analyzeText])
 
   function removeItem(id) {
@@ -468,7 +518,7 @@ export default function DailyTracker() {
         ))}
       </ul>
 
-      <input ref={fileRef} type="file" accept="image/jpeg,image/png,image/webp,image/gif" className="hidden" onChange={handleFileChange} />
+      <input ref={fileRef} type="file" multiple accept={MEAL_PHOTO_TYPES.join(',')} className="hidden" onChange={handleFileChange} />
 
       <div className="pointer-events-none fixed inset-x-0 bottom-[calc(5.5rem+max(0.75rem,env(safe-area-inset-bottom)))] z-[45] flex justify-center px-4 pb-2">
         <div className="pointer-events-auto w-full max-w-[398px] space-y-2">
@@ -487,19 +537,28 @@ export default function DailyTracker() {
               {aiMessage}
             </p>
           ) : null}
-          {pendingPhoto ? (
+          {hasPhotos ? (
             <div className="space-y-3 rounded-2xl border border-white/10 bg-[#12121a]/95 p-3 shadow-[0_12px_40px_rgba(0,0,0,0.45)] backdrop-blur-md">
-              <div className="relative overflow-hidden rounded-xl border border-white/10">
-                <img
-                  src={pendingPhoto.dataUrl}
-                  alt="Meal preview"
-                  className="max-h-44 w-full object-cover"
-                />
+              <div className="flex gap-2 overflow-x-auto" aria-label="Attached meal photos">
+                {mealPhotos.map(({ id, dataUrl }, index) => (
+                  <div key={id} className="relative h-24 w-24 shrink-0 overflow-hidden rounded-xl border border-white/10">
+                    <img src={dataUrl} alt={`Meal photo ${index + 1}`} className="h-full w-full object-cover" />
+                    <button
+                      type="button"
+                      onClick={() => removeMealPhoto(id)}
+                      disabled={voiceBusy || readingPhotos}
+                      className="absolute right-1 top-1 rounded-full bg-black/75 px-2 py-0.5 text-white disabled:opacity-40"
+                      aria-label={`Remove photo ${index + 1}`}
+                    >
+                      ×
+                    </button>
+                  </div>
+                ))}
               </div>
               <textarea
                 value={draft}
                 onChange={(e) => setDraft(e.target.value)}
-                placeholder="Add details, e.g. chicken, rice, around 500g…"
+                placeholder="Add details, e.g. half the can or 100 g of rice…"
                 disabled={voiceBusy}
                 rows={2}
                 className="w-full resize-none rounded-xl bg-[#1a1a24] px-3 py-2.5 text-[14px] text-white outline-none placeholder:text-zinc-600 disabled:opacity-50"
@@ -516,18 +575,10 @@ export default function DailyTracker() {
                 <button
                   type="button"
                   onClick={handlePickPhoto}
-                  disabled={voiceBusy || !hasApiKey}
+                  disabled={!canAddPhoto}
                   className="rounded-full border border-white/15 px-4 py-2.5 text-[13px] font-medium text-zinc-300 disabled:opacity-40"
                 >
-                  Change photo
-                </button>
-                <button
-                  type="button"
-                  onClick={clearPendingPhoto}
-                  disabled={voiceBusy}
-                  className="rounded-full border border-white/15 px-4 py-2.5 text-[13px] font-medium text-zinc-400 disabled:opacity-40"
-                >
-                  Remove
+                  Add photos
                 </button>
               </div>
             </div>
@@ -536,7 +587,7 @@ export default function DailyTracker() {
             <button
               type="button"
               onClick={toggleVoice}
-              disabled={voicePhase === 'transcribing' || loading}
+              disabled={voicePhase === 'transcribing' || loading || readingPhotos}
               className={`flex h-11 w-11 shrink-0 items-center justify-center rounded-full text-[#0a0a0f] ${
                 voicePhase === 'recording' ? 'animate-pulse bg-cyan-300' : 'bg-gradient-to-br from-cyan-400 to-blue-600'
               } disabled:opacity-40`}
@@ -547,13 +598,13 @@ export default function DailyTracker() {
             <button
               type="button"
               onClick={handlePickPhoto}
-              disabled={voiceBusy || !hasApiKey}
+              disabled={!canAddPhoto}
               className="flex h-9 w-9 shrink-0 items-center justify-center rounded-full text-zinc-400 hover:bg-white/5 hover:text-zinc-200 disabled:opacity-40"
-              aria-label={pendingPhoto ? 'Change photo' : 'Upload photo'}
+              aria-label={hasPhotos ? 'Add more photos' : 'Upload photos'}
             >
               <IconCamera />
             </button>
-            {!pendingPhoto ? (
+            {!hasPhotos ? (
               <input
                 value={draft}
                 onChange={(e) => setDraft(e.target.value)}
@@ -563,14 +614,14 @@ export default function DailyTracker() {
                 className="min-w-0 flex-1 bg-transparent text-[14px] text-white outline-none placeholder:text-zinc-600 disabled:opacity-50"
               />
             ) : (
-              <p className="min-w-0 flex-1 truncate px-1 text-[13px] text-zinc-500">Photo ready — add details above</p>
+              <p className="min-w-0 flex-1 truncate px-1 text-[13px] text-zinc-500">{mealPhotos.length} / {MAX_MEAL_PHOTOS} photos</p>
             )}
             <button
               type="button"
               onClick={handleSend}
-              disabled={pendingPhoto ? !canAnalyzeMeal : !canSendText}
+              disabled={hasPhotos ? !canAnalyzeMeal : !canSendText}
               className="flex h-11 w-11 shrink-0 items-center justify-center rounded-full bg-gradient-to-br from-cyan-400 to-blue-600 text-[#0a0a0f] disabled:opacity-40"
-              aria-label={pendingPhoto ? 'Analyze meal' : 'Send'}
+              aria-label={hasPhotos ? 'Analyze attached photos' : 'Send'}
             >
               <IconSend />
             </button>
