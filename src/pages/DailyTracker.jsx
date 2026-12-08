@@ -44,7 +44,7 @@ export default function DailyTracker() {
   const [dateKey, setDateKey] = useState(getTodayDateKey)
   const [items, setItems] = useState(() => loadDailyLog(getTodayDateKey()))
   const [draft, setDraft] = useState('')
-  /** @type {{ dataUrl: string, base64: string } | null} */
+  /** @type {{ dataUrl: string } | null} */
   const [pendingPhoto, setPendingPhoto] = useState(null)
   const [loading, setLoading] = useState(false)
   const [analyzingMeal, setAnalyzingMeal] = useState(false)
@@ -162,7 +162,7 @@ export default function DailyTracker() {
   async function handleAnalyzeMeal() {
     if (!pendingPhoto || loading) return
     const description = draft.trim()
-    await runAnalysis(description, pendingPhoto.base64)
+    await runAnalysis(description, pendingPhoto.dataUrl)
   }
 
   async function handleSend() {
@@ -188,6 +188,7 @@ export default function DailyTracker() {
     const file = e.target.files?.[0]
     e.target.value = ''
     if (!file || loading) return
+    setPendingPhoto(null)
     setAiMessage('')
     const reader = new FileReader()
     reader.onerror = () => {
@@ -199,8 +200,11 @@ export default function DailyTracker() {
         setAiMessage('Could not read image.')
         return
       }
-      const base64 = dataUrl.includes(',') ? dataUrl.split(',')[1] : dataUrl
-      setPendingPhoto({ dataUrl, base64 })
+      if (!/^data:image\/(?:jpeg|png|webp|gif);base64,/i.test(dataUrl)) {
+        setAiMessage('Choose a JPEG, PNG, WebP, or GIF image. Convert HEIC photos to JPEG first.')
+        return
+      }
+      setPendingPhoto({ dataUrl })
     }
     reader.readAsDataURL(file)
   }
@@ -464,7 +468,7 @@ export default function DailyTracker() {
         ))}
       </ul>
 
-      <input ref={fileRef} type="file" accept="image/*" className="hidden" onChange={handleFileChange} />
+      <input ref={fileRef} type="file" accept="image/jpeg,image/png,image/webp,image/gif" className="hidden" onChange={handleFileChange} />
 
       <div className="pointer-events-none fixed inset-x-0 bottom-[calc(5.5rem+max(0.75rem,env(safe-area-inset-bottom)))] z-[45] flex justify-center px-4 pb-2">
         <div className="pointer-events-auto w-full max-w-[398px] space-y-2">
