@@ -97,6 +97,11 @@ function normalizeBase64ToDataUrl(base64) {
   return `data:image/jpeg;base64,${trimmed}`
 }
 
+function openAiErrorMessage(data, statusText) {
+  const error = data?.error
+  return (typeof error === 'string' ? error : error?.message) || data?.message || statusText || 'OpenAI request failed'
+}
+
 function parseNutritionJson(text) {
   const raw = (text || '').trim()
   const unfenced = raw
@@ -149,8 +154,7 @@ async function openAiChat({ apiKey, messages, responseFormatJson = false, maxCom
 
   const data = await res.json().catch(() => ({}))
   if (!res.ok) {
-    const msg = data?.error?.message || data?.message || res.statusText || 'OpenAI request failed'
-    throw new Error(msg)
+    throw new Error(openAiErrorMessage(data, res.statusText))
   }
   const content = data?.choices?.[0]?.message?.content
   if (!content) throw new Error('Empty response from OpenAI')
@@ -294,7 +298,7 @@ export async function analyzeImage(base64, prompt) {
 
   const dataUrl = normalizeBase64ToDataUrl(base64)
   const plainBase64 = dataUrl.includes(',') ? dataUrl.split(',')[1] : dataUrl
-  const mediaType = dataUrl.startsWith('data:image/png') ? 'image/png' : 'image/jpeg'
+  const mediaType = dataUrl.slice('data:'.length, dataUrl.indexOf(';')).toLowerCase()
 
   try {
     let text
@@ -348,8 +352,7 @@ export async function analyzeImage(base64, prompt) {
       })
       const data = await res.json().catch(() => ({}))
       if (!res.ok) {
-        const msg = data?.error?.message || data?.message || res.statusText || 'OpenAI request failed'
-        throw new Error(msg)
+        throw new Error(openAiErrorMessage(data, res.statusText))
       }
       text = data?.choices?.[0]?.message?.content
       if (!text) throw new Error('Empty response from OpenAI')
@@ -487,7 +490,7 @@ export async function analyzeDailyTrackerInput({ text, imageBase64, currentItems
     if (imageBase64) {
       const dataUrl = normalizeBase64ToDataUrl(imageBase64)
       const plainBase64 = dataUrl.includes(',') ? dataUrl.split(',')[1] : dataUrl
-      const mediaType = dataUrl.startsWith('data:image/png') ? 'image/png' : 'image/jpeg'
+      const mediaType = dataUrl.slice('data:'.length, dataUrl.indexOf(';')).toLowerCase()
 
       if (provider === 'claude') {
         outText = await anthropicMessages({
@@ -534,8 +537,7 @@ export async function analyzeDailyTrackerInput({ text, imageBase64, currentItems
         })
         const data = await res.json().catch(() => ({}))
         if (!res.ok) {
-          const msg = data?.error?.message || data?.message || res.statusText || 'OpenAI request failed'
-          throw new Error(msg)
+          throw new Error(openAiErrorMessage(data, res.statusText))
         }
         outText = data?.choices?.[0]?.message?.content
         if (!outText) throw new Error('Empty response from OpenAI')
